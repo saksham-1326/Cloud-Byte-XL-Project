@@ -18,7 +18,7 @@ from backend.tests.test_ai_ml_rca import job_case
 @pytest.fixture
 def gemini(monkeypatch):
     monkeypatch.setenv('RCA_PROVIDER','gemini')
-    monkeypatch.setenv('RCA_MODEL','gemini-2.5-flash')
+    monkeypatch.setenv('RCA_MODEL','gemini-3.5-flash-lite')
     monkeypatch.setenv('GEMINI_API_KEY','private-test-key')
     return GeminiProvider()
 
@@ -98,7 +98,7 @@ def test_provider_selection_preserves_openai_and_rejects_unknown(gemini,monkeypa
 
 
 def test_model_metadata_does_not_claim_free_quota(gemini,monkeypatch):
-    mock_response(monkeypatch,{'name':'models/gemini-2.5-flash','supportedGenerationMethods':['generateContent']},[])
+    mock_response(monkeypatch,{'name':'models/gemini-3.5-flash-lite','supportedGenerationMethods':['generateContent']},[])
     result=gemini.check_model()
     assert result['free_quota']=='unconfirmed_until_generation'
     assert result['billing_tier']=='not_exposed_by_model_metadata'

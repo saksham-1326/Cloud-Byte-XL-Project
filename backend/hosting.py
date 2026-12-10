@@ -1,16 +1,26 @@
 """Fail-closed Render public-demo profile; local behavior remains separate."""
 import os,logging,ipaddress
 from urllib.parse import urlsplit
-from flask import request,jsonify
+from collections import OrderedDict
+from threading import Lock
+from time import monotonic
+from flask import g, request, jsonify
 from .database import configuration
-from .ai_intelligence.github import repository_name,redact
+from .ai_intelligence.github import public_repository_parts, repository_allowlist, redact
 
-PUBLIC_READS={'/','/healthz','/readyz','/api/github/repository/latest',
+PUBLIC_READS={'/','/healthz','/readyz',
              *('/api/ai/v1/'+p for p in ['overview','runs','predictions','models','rca','evaluation','outcomes'])}
 PUBLIC_POST_READS={'/api/github/repository','/api/github/file'}
 
+PUBLIC_SCAN_WINDOW = 60
+PUBLIC_SCAN_REQUESTS = 15
+PUBLIC_SCAN_CONCURRENCY = 2
+
+
 def validate_environment(env=None):
     e=os.environ if env is None else env
+    if e.get('PUBLIC_REPOSITORY_SCAN_ENABLED', '0') not in {'0', '1'}:
+        raise ValueError('PUBLIC_REPOSITORY_SCAN_ENABLED must be 0 or 1.')
     if e.get('PUBLIC_DEMO_MODE')!='1':raise ValueError('Hosted entry point requires PUBLIC_DEMO_MODE=1.')
     if e.get('RCA_PROVIDER','none')!='none' or e.get('CI_CALLBACK_ENABLED','0')!='0' or e.get('FLASK_DEBUG','0')!='0':
         raise ValueError('Hosted public demo requires providers, callbacks and debug disabled.')
@@ -20,7 +30,7 @@ def validate_environment(env=None):
         if u.scheme!='https' or not u.hostname or u.hostname in ('localhost','127.0.0.1','::1') or u.username or u.password or u.path or u.query or u.fragment or '*' in origin:
             raise ValueError('CORS_ORIGINS must contain exact HTTPS frontend origins.')
     if not origins:raise ValueError('Explicit CORS_ORIGINS required.')
-    repos={repository_name(x.strip()) for x in e.get('AI_ALLOWED_REPOSITORIES','').split(',') if x.strip()}
+    repos=repository_allowlist(e.get('AI_ALLOWED_REPOSITORIES',''))
     if not repos:raise ValueError('Explicit AI_ALLOWED_REPOSITORIES required.')
     cfg=configuration(e)
     if not all(cfg.get(k) for k in ('host','dbname','user','password')) or cfg.get('sslmode') not in ('require','verify-ca','verify-full'):
@@ -43,6 +53,19 @@ class SafeLogFilter(logging.Filter):
 def register_public_demo(app,connect,allowed):
     app.config.update(DEBUG=False,MAX_CONTENT_LENGTH=65536,PROPAGATE_EXCEPTIONS=False)
     for handler in app.logger.handlers:handler.addFilter(SafeLogFilter())
+    universal = os.getenv('PUBLIC_REPOSITORY_SCAN_ENABLED') == '1'
+    lock = Lock()
+    clients = OrderedDict()
+    active = {}
+    scan_path = '/api/github/repository'
+
+    @app.teardown_request
+    def release_scan_slot(_error):
+        slot = g.pop('public_scan_slot', None)
+        if slot is not None:
+            with lock:
+                active.pop(slot, None)
+
     @app.before_request
     def public_gate():
         path=request.path
@@ -55,10 +78,34 @@ def register_public_demo(app,connect,allowed):
             if not isinstance(data,dict):return jsonify(status='FAILED',message='JSON object required.'),400
             raw=data.get('url','')
             if not isinstance(raw,str):return jsonify(status='FAILED',message='Repository URL required.'),400
-            u=urlsplit(raw);parts=u.path.strip('/').removesuffix('.git').split('/')
-            if u.scheme!='https' or u.hostname!='github.com' or u.username or u.password or u.query or u.fragment or len(parts)!=2:
+            try:
+                owner, name = public_repository_parts(raw)
+                repo = f"{owner}/{name}".lower()
+            except ValueError:
                 return jsonify(status='FAILED',message='Approved HTTPS GitHub repository URL required.'),400
-            if '/'.join(parts).lower() not in allowed:return jsonify(status='FAILED',message='Repository is not allowlisted.'),403
+            if not universal and repo not in allowed:
+                return jsonify(status='FAILED', message='Repository is not allowlisted.'), 403
+            now = monotonic()
+            client = request.remote_addr or ''
+            with lock:
+                while clients and next(iter(clients.values()))[0] <= now:
+                    clients.popitem(last=False)
+                if client not in clients:
+                    if len(clients) >= 4096:
+                        return jsonify(status='FAILED', message='Public scanner is busy. Retry shortly.'), 503
+                    clients[client] = (now + PUBLIC_SCAN_WINDOW, 0)
+                expires, count = clients[client]
+                if count >= PUBLIC_SCAN_REQUESTS:
+                    return jsonify(status='FAILED', message='Too many repository requests. Retry shortly.'), 429, {'Retry-After': str(max(1, int(expires - now + 1)))}
+                if path == scan_path and repo in active.values():
+                    return jsonify(status='FAILED', message='A scan for this repository is already in progress. Retry shortly.'), 409
+                if len(active) >= PUBLIC_SCAN_CONCURRENCY:
+                    return jsonify(status='FAILED', message='Public scanner is busy. Retry shortly.'), 503
+                clients[client] = (expires, count + 1)
+                slot = object()
+                active[slot] = repo if path == scan_path else None
+                g.public_scan_slot = slot
+                g.public_scan_deadline = now + 65
             return None
         return jsonify(status='FAILED',message='Endpoint unavailable in read-only public demo.'),403
     @app.get('/healthz')

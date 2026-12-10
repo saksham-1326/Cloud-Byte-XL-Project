@@ -58,7 +58,7 @@ Set these in Render's server-side environment, not in Git:
 | `DB_SSLMODE` | `require` minimum; prefer provider-supported `verify-full` with its trusted CA |
 | `PUBLIC_DEMO_MODE` | `1`, required by hosted entry point |
 | `CORS_ORIGINS` | Exact `https://<approved-vercel-domain>`, no trailing slash |
-| `AI_ALLOWED_REPOSITORIES` | `saksham-1326/cloud-byte-xl-project` |
+| `AI_ALLOWED_REPOSITORIES` | `saksham-1326/cloud-byte-xl-project,ishitanainwal/devops-exercises` |
 | `RCA_PROVIDER` | `none` |
 | `CI_CALLBACK_ENABLED` | `0` |
 | `FLASK_DEBUG` | `0` |
@@ -77,6 +77,7 @@ Set these public build-time values in Vercel for the intended environment:
 
 ```text
 VITE_API_BASE_URL=https://<approved-render-service>.onrender.com
+VITE_ALLOWED_REPOSITORIES=saksham-1326/Cloud-Byte-XL-Project,IshitaNainwal/devops-exercises
 VITE_ENABLE_MODEL_TRAINING=false
 VITE_ENABLE_LIVE_PREDICTIONS=false
 VITE_ENABLE_PROVIDER_CALLS=false

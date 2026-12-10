@@ -22,7 +22,7 @@ services:
       - key: CI_CALLBACK_ENABLED
         value: '0'
       - key: AI_ALLOWED_REPOSITORIES
-        value: saksham-1326/cloud-byte-xl-project
+        value: saksham-1326/cloud-byte-xl-project,ishitanainwal/devops-exercises
       - key: DB_SSLMODE
         value: require
       - key: DATABASE_URL

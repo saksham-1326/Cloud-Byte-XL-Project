@@ -1,5 +1,7 @@
 # Cloud-ByteXL Frontend — Mission Control UI
 
+Final verification records are in [`../docs/FINAL_PROJECT_VERIFICATION.md`](../docs/FINAL_PROJECT_VERIFICATION.md). Successful scans measure browser request duration with a monotonic clock. JSON reports include that duration, the exact analyzed revision, file inventory/count and detected languages alongside the dashboard assessment. Inventory does not mean every file was inspected; source analysis remains bounded. The landing page names pytest/CI without presenting a hardcoded historical test count as a current result.
+
 This is the user-provided **Cloud-ByteXL-Frontend-UI.zip** React 19 + Vite 8 frontend integrated into the existing Cloud-ByteXL repository. It replaces the previous frontend UI only, keeping Flask, Render, Neon PostgreSQL, the existing inference/quality guards and repository-analysis APIs unchanged. The interactive landing page and Mission Control workspace come from the uploaded design.
 
 ## Run locally
@@ -48,11 +50,13 @@ After a successful repository assessment the frontend renders a small, dismissib
 
 ### Repository access and mock functional checks
 
-The hosted demo permits one approved GitHub repository:
-`saksham-1326/Cloud-Byte-XL-Project`. The Connect modal pre-fills the
-approved URL, accepts harmless case and `.git` variations, and rejects
-other repositories before sending an HTTP request. The backend still applies
-its independent `AI_ALLOWED_REPOSITORIES` authorization gate.
+The public read-only demo approves `saksham-1326/Cloud-Byte-XL-Project`
+and `IshitaNainwal/devops-exercises`. The Connect dialog lists the approved
+repositories and accepts URL variations in case and the `.git` suffix.
+Set `VITE_ALLOWED_REPOSITORIES` at build time to a comma-separated list of
+approved GitHub full names and keep it synchronized with Render's independent
+`AI_ALLOWED_REPOSITORIES` gate. AI Intelligence shows the selected repository's
+stored history and displays an empty state when there are no stored attempts.
 
 Run `npm test`, `npm run lint`, and `npm run build`. The offline test suite
 covers the 12 navigation destinations, scan recovery, selected UI actions,

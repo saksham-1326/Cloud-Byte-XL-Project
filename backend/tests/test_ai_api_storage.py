@@ -112,3 +112,46 @@ def test_distinct_manual_reviews_and_dispute_status(monkeypatch):
         assert measured['agreement']==.8 and measured['reviewer_pairs']==1
     finally:
         store.query('DELETE FROM ai_runs WHERE repository=%s',(repo,))
+
+@pytest.mark.skipif(os.getenv('AI_TEST_DATABASE') != '1', reason='Explicit PostgreSQL integration opt-in required')
+def test_public_ai_history_isolated_by_approved_repository(monkeypatch):
+    from datetime import datetime, timezone
+
+    history_repo = 'ai-test/history-' + uuid.uuid4().hex
+    empty_repo = 'ai-test/empty-' + uuid.uuid4().hex
+    store = Store(get_db_connection)
+    version = str(uuid.uuid4())
+    run = {'id': 1, 'run_attempt': 1, 'workflow_id': 1, 'head_sha': 'a'*40,
+           'created_at': datetime.now(timezone.utc).isoformat(),
+           'status': 'completed', 'conclusion': 'failure'}
+
+    try:
+        store.save_run(history_repo, run, [])
+        store.model(history_repo, version, {'status': 'experimental', 'threshold': .5})
+        report_id = store.save_report(history_repo, 1, 1, {'engine': 'evidence_rules', 'model_version': 'test'})
+        with monkeypatch.context() as env:
+            env.setenv('PUBLIC_DEMO_MODE', '1')
+            env.setenv('AI_ALLOWED_REPOSITORIES', f'{history_repo},{empty_repo}')
+            client = app.test_client()
+
+            def overview(repo):
+                return client.get('/api/ai/v1/overview', query_string={'repository': repo})
+
+            history = overview(history_repo).json['data']
+            assert history['repository'] == history_repo
+            assert history['run_count'] == 1
+            assert history['model_versions'][0]['version'] == version
+            assert str(history['reports'][0]['id']) == str(report_id)
+
+            empty = overview(empty_repo).json['data']
+            assert empty['repository'] == empty_repo
+            assert empty['run_count'] == 0
+            assert empty['model'] is None
+            for field in ('runs', 'model_versions', 'predictions', 'reports'):
+                assert empty[field] == []
+            assert overview('unapproved/repo').status_code == 400
+            env.delenv('AI_ALLOWED_REPOSITORIES')
+            assert overview(history_repo).status_code == 400
+    finally:
+        store.query('DELETE FROM ai_runs WHERE repository=%s', (history_repo,))
+        store.query('DELETE FROM ai_models WHERE repository=%s', (history_repo,))
