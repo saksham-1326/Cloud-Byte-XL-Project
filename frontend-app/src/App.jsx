@@ -2,7 +2,7 @@ import MissionControlLanding from "./MissionControlLanding.jsx";
 import AIIntelligence from "./AIIntelligence.jsx";
 import { API_BASE, requestJson } from "./api.js";
 import { buildRepositoryReport } from "./repositoryData.js";
-import { APPROVED_REPOSITORIES, DEMO_REPOSITORY, DEMO_REPOSITORY_URL, validateDemoRepository } from "./repoAccess.js";
+import { DEMO_REPOSITORIES, DEMO_REPOSITORY, DEMO_REPOSITORY_URL, normalizeRepositoryUrl } from "./repoAccess.js";
 import { REPO, HEALTH, SUBSCORES, METRICS, SEVERITY_COUNTS, ISSUES, ARCH, SECURITY, RECOMMENDATIONS, ACTIVITY, CONTRIBUTORS, COMMITS, LANGUAGES, REPOSITORY_FILES, ANALYSIS_STEPS, ANALYSIS_HISTORY, subscribeRepository, getRepositoryRevision, publishRepositoryData } from "./repositoryData.js";
 import { useState, useRef, useEffect, useSyncExternalStore } from "react";
 import {
@@ -842,7 +842,7 @@ function IssueDetailModal({ issue, onClose, onMarkReviewed, reviewed }) {
 }
 
 function ConnectRepoModal({ open, onClose, onConnect }) {
-  const [url, setUrl] = useState(() => APPROVED_REPOSITORIES[0] ? "https://github.com/" + APPROVED_REPOSITORIES[0] : "");
+  const [url, setUrl] = useState("");
   if (!open) return null;
   return (
     <div
@@ -860,7 +860,7 @@ function ConnectRepoModal({ open, onClose, onConnect }) {
         <div className="mb-5 flex items-start justify-between">
           <div>
             <h3 className="text-base font-bold text-slate-100">Connect GitHub Repository</h3>
-            <p className="mt-0.5 text-sm text-muted">Choose an approved repository or enter its GitHub URL.</p>
+            <p className="mt-0.5 text-sm text-muted">Enter a public GitHub repository URL or choose an example.</p>
           </div>
           <button
             onClick={onClose}
@@ -870,8 +870,8 @@ function ConnectRepoModal({ open, onClose, onConnect }) {
             <X className="h-4 w-4" />
           </button>
         </div>
-        <ul className="mb-4 space-y-1" aria-label="Approved repositories">
-          {APPROVED_REPOSITORIES.map(repo => (
+        <ul className="mb-4 space-y-1" aria-label="Example repositories">
+          {DEMO_REPOSITORIES.map(repo => (
             <li key={repo}>
               <button type="button" className="text-sm text-cyan-300 hover:underline"
                 onClick={() => setUrl("https://github.com/" + repo)}>{repo}</button>
@@ -1144,7 +1144,7 @@ export default function App() {
     try {
       // Validate before a network call so incorrect repository permissions
       // result in a helpful inline message, never an unhandled backend 403.
-      repoUrl = validateDemoRepository(url || "");
+      repoUrl = normalizeRepositoryUrl(url || "");
     } catch (error) {
       setConnectionError(error.message || "Invalid GitHub repository URL.");
       setShowConnectModal(false);
@@ -1174,7 +1174,7 @@ export default function App() {
         throw new Error("Repository analysis returned incomplete evidence. Retry after checking Render availability.");
       }
       if (("https://github.com/" + data.repository.fullName).toLowerCase() !== repoUrl.toLowerCase()) {
-        throw new Error("GitHub returned a different repository. Check the approved repository URL.");
+        throw new Error("GitHub returned a different repository. Check the repository URL.");
       }
       data.scanDurationMs = Math.max(0, performance.now() - scanStarted);
       publishRepositoryData(data);
@@ -1185,9 +1185,7 @@ export default function App() {
       pushToast(`Connected to ${data.repository?.fullName || data.repository?.name}`);
     } catch (error) {
       if(error.name==="AbortError" || analysisRequest.current!==controller)return;
-      setConnectionError(error.message === "Repository is not allowlisted."
-        ? "The server has not approved this repository. Choose another listed repository or ask the administrator to synchronize the demo configuration."
-        : error.message || "Repository analysis unavailable.");
+      setConnectionError(error.message || "Repository analysis unavailable.");
       // Preserve the last successfully analyzed repository when a refresh fails.
       pushToast(error.message || "Failed to connect GitHub repository");
     } finally {

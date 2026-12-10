@@ -19,7 +19,9 @@ export async function requestJson(url, options = {}) {
     catch { throw new Error("Backend returned invalid JSON. Retry after checking the server."); }
     if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error("Backend returned an invalid response contract.");
     if (!response.ok || result?.status === "FAILED") {
-      throw new Error(result?.message || `Backend request failed (HTTP ${response.status}).`);
+      const error = new Error(result?.message || `Backend request failed (HTTP ${response.status}).`);
+      error.code = result.code;
+      throw error;
     }
     if (!["SUCCESS", "ACCEPTED"].includes(result.status)) throw new Error("Backend response is missing a supported status.");
     return result;

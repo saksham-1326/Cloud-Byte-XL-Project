@@ -111,3 +111,64 @@ def test_public_latest_never_reaches_unscoped_handler(first, second):
     for repo in (first, second):
         assert client.post("/api/github/repository", json={"url": f"https://github.com/{repo}"}).status_code == 200
         assert_latest_blocked()
+
+
+def test_universal_scan_is_opt_in_rate_limited_and_does_not_authorize_ai(monkeypatch):
+    from backend.ai_intelligence.api import register_ai
+
+    repo_url = "https://github.com/octocat/Hello-World"
+    assert create_mock_app().test_client().post("/api/github/repository", json={"url": repo_url}).status_code == 403
+    monkeypatch.setenv("PUBLIC_REPOSITORY_SCAN_ENABLED", "1")
+    monkeypatch.setenv("PUBLIC_DEMO_MODE", "1")
+    monkeypatch.setenv("AI_ALLOWED_REPOSITORIES", DEMO)
+    monkeypatch.setattr("backend.hosting.PUBLIC_SCAN_REQUESTS", 2)
+    app = create_mock_app()
+
+    def no_database():
+        pytest.fail("Unapproved AI history must not query the database")
+
+    register_ai(app, no_database)
+    client = app.test_client()
+    assert client.post("/api/github/repository", json={"url": repo_url}).status_code == 200
+    assert client.post("/api/github/file", json={"url": repo_url}).status_code == 200
+    limited = client.post("/api/github/repository", json={"url": repo_url})
+    assert limited.status_code == 429 and "Retry-After" in limited.headers
+    assert client.post("/api/github/repository", json={"url": repo_url},
+                       environ_overrides={"REMOTE_ADDR": "192.0.2.2"}).status_code == 200
+    overview = client.get("/api/ai/v1/overview?repository=octocat/Hello-World")
+    assert overview.status_code == 404
+    assert overview.json["code"] == "AI_HISTORY_UNAVAILABLE"
+    assert "data" not in overview.json
+    assert client.post("/api/ai/v1/train", json={"repository": "octocat/Hello-World"}).status_code == 403
+    assert client.get("/api/github/repository/latest").status_code == 403
+
+
+def test_inflight_requests_are_bounded_and_identical_scans_are_rejected(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    monkeypatch.setenv("PUBLIC_REPOSITORY_SCAN_ENABLED", "1")
+    monkeypatch.setattr("backend.hosting.PUBLIC_SCAN_CONCURRENCY", 1)
+    app = Flask(__name__)
+    register_public_demo(app, None, {DEMO, EXERCISES})
+    entered, release = Event(), Event()
+
+    @app.post("/api/github/repository")
+    def analyze():
+        entered.set()
+        assert release.wait(5)
+        return jsonify(status="SUCCESS")
+
+    def scan(repo):
+        return app.test_client().post("/api/github/repository", json={"url": f"https://github.com/{repo}"})
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            first = pool.submit(scan, DEMO)
+            assert entered.wait(5)
+            assert scan(DEMO.upper()).status_code == 409
+            assert scan(EXERCISES).status_code == 503
+        finally:
+            release.set()
+        assert first.result(timeout=5).status_code == 200
+    assert scan(EXERCISES).status_code == 200

@@ -19,6 +19,7 @@ function LogEvidence({items}) {
 }
 
 export default function AIIntelligence({ repository, apiBase }) {
+  const [historyUnavailable,setHistoryUnavailable]=useState(false);
   const [data,setData]=useState(null);const [error,setError]=useState("");const [loading,setLoading]=useState(true);
   const [adminToken,setAdminToken]=useState("");const [task,setTask]=useState(null);const [notice,setNotice]=useState("");
   const [acknowledgedReport,setAcknowledgedReport]=useState(null);const [reviewSubmitting,setReviewSubmitting]=useState(false);
@@ -27,20 +28,25 @@ export default function AIIntelligence({ repository, apiBase }) {
     return requestJson(`${apiBase}/api/ai/v1${path}`,{...options,headers:{...(options.body ? {"Content-Type":"application/json"} : {}),...(adminToken ? {"X-AI-Admin":adminToken} : {})}});
   },[apiBase,adminToken]);
   const fetchOverview = useCallback(async signal => {
-    const result = await request("/overview?repository=" + encodeURIComponent(repository), {signal, timeoutMs:60000});
+    const result = await request("/overview?repository=" + encodeURIComponent(repository), {signal, timeoutMs:60000})
+      .catch(error => {
+        if (error.code === "AI_HISTORY_UNAVAILABLE") return null;
+        throw error;
+      });
+    if (!result) return null;
     if (result.data?.repository?.toLowerCase() !== repository.toLowerCase()) {
       throw new Error("The AI service returned intelligence for a different repository.");
     }
     return result.data;
   }, [request, repository]);
   const load=useCallback(async(signal)=>{
-    try {setData(await fetchOverview(signal));setError("");}
+    try {const overview=await fetchOverview(signal);setData(overview);setHistoryUnavailable(!overview);setError("");}
     catch(e){if(e.name!=="AbortError")setError(e.message);}finally{setLoading(false);}
   },[fetchOverview]);
   useEffect(()=>{
     const controller=new AbortController();
     fetchOverview(controller.signal)
-      .then(overview=>{setData(overview);setError("");setLoading(false);})
+      .then(overview=>{setData(overview);setHistoryUnavailable(!overview);setError("");setLoading(false);})
       .catch(e=>{if(e.name!=="AbortError"){setError(e.message);setLoading(false);}});
     return()=>controller.abort();
   },[fetchOverview]);
@@ -60,6 +66,13 @@ export default function AIIntelligence({ repository, apiBase }) {
   const queued=data?.runs?.find(run=>run.status==="queued");
   const preparedReview=reviewPayload(review,reviewer,Boolean(reportRecord && acknowledgedReport===reportRecord.id));
   const submitReview=async()=>{if(!allowAdminActions || !reportRecord || !preparedReview || reviewSubmitting)return;setReviewSubmitting(true);try{await request(`/rca/${reportRecord.id}/verify`,{method:"POST",body:JSON.stringify({repository,...preparedReview})});setNotice("Manual review recorded. Reviewer identity is self-reported; this is not an assisted recommendation.");setAcknowledgedReport(null);await load();}catch(e){setError(e.message);}finally{setReviewSubmitting(false);}};
+  if (historyUnavailable) return <div className="platform-page ai-workspace">
+    <h1>AI Intelligence</h1>
+    <p>No AI history is available for <strong>{repository}</strong> in the public workspace.</p>
+    <p>Repository analysis and reports remain available.</p>
+    <button className="neon-primary" onClick={()=>{setLoading(true);load();}} disabled={loading}>Refresh intelligence</button>
+    {error && <p role="alert">{error}</p>}
+  </div>;
   return <div className="platform-page ai-workspace"><header className="platform-heading"><div><div className="page-kicker"><BrainCircuit size={13}/> AI INTELLIGENCE / EXPERIMENTAL</div><h1>Predict. Diagnose. Verify.</h1><p>Real GitHub Actions history, evidence-grounded failure analysis, and measurable experimental models.</p></div><button className="neon-primary" onClick={()=>{setLoading(true);load();}} disabled={loading}><RefreshCw size={15} className={loading ? "animate-spin" : ""}/>Refresh intelligence</button><span className="page-revision">{repository}</span></header>
     {allowAdminActions && <details className="ai-access"><summary>Administrator access</summary><p>Local backend access works without a token unless AI_ADMIN_TOKEN is configured. This field accepts that separate administrator token, never a GitHub or LLM API key.</p><input type="password" aria-label="AI administrator token" value={adminToken} onChange={event=>{setAdminToken(event.target.value);setLoading(true);setData(null);setError("");setReview(initialReview);setAcknowledgedReport(null);}} autoComplete="off" placeholder="Optional AI administrator token"/></details>}
     {error && <div className="ai-alert error" role="alert"><AlertTriangle size={18}/><div><strong>Action unavailable</strong><p>{error}</p></div></div>}

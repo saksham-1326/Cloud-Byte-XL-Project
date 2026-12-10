@@ -112,3 +112,63 @@ assert c.get('/api/database/test').status_code==403
 assert not app.debug
 """
     subprocess.run([sys.executable,'-c',code],env=child,check=True,capture_output=True,timeout=30)
+
+
+@pytest.mark.parametrize(("upstream", "expected"), [(301, 409), (403, 429), (429, 429), (409, 422)])
+def test_hosted_github_errors_are_safe_and_never_redirect(monkeypatch, upstream, expected):
+    from urllib.error import HTTPError
+    from backend.ai_intelligence.github import NoGitHubRedirects
+
+    monkeypatch.setenv("PUBLIC_DEMO_MODE", "1")
+    monkeypatch.setenv("GITHUB_TOKEN", "unused-test-token")
+    module = importlib.import_module("backend.app")
+
+    def opener(handler):
+        assert isinstance(handler, NoGitHubRedirects)
+        assert handler.redirect_request(None, None, 301, "", {}, "https://other.invalid") is None
+
+        class FakeOpener:
+            def open(self, req, timeout):
+                assert req.host == "api.github.com"
+                assert not req.has_header("Authorization")
+                raise HTTPError(req.full_url, upstream, "sensitive upstream text", {"X-RateLimit-Remaining":"0"}, None)
+
+        return FakeOpener()
+
+    monkeypatch.setattr(module.urllib.request, "build_opener", opener)
+    for endpoint in ("/api/github/repository", "/api/github/file"):
+        result = module.app.test_client().post(endpoint, json={"url":"https://github.com/octocat/Hello-World","path":"README"})
+        assert result.status_code == expected
+        assert "sensitive" not in result.json["message"]
+
+
+@pytest.mark.parametrize("resource", ["scan", "preview"])
+def test_hosted_oversized_repository_or_preview(monkeypatch, resource):
+    monkeypatch.setenv("PUBLIC_DEMO_MODE", "1")
+    module = importlib.import_module("backend.app")
+
+    def github(path):
+        if path == "/repos/octocat/Hello-World":
+            return {"full_name":"octocat/Hello-World", "private":False, "default_branch":"main"}
+        if "/git/trees/" in path:
+            return {"truncated":True}
+        if "/contents/" in path:
+            return {"type":"file","size":module.PUBLIC_PREVIEW_MAX_BYTES+1}
+        if path.endswith("/languages"):
+            return {}
+        return {"sha":"a"*40}
+
+    monkeypatch.setattr(module, "github_request", github)
+    route = "/api/github/repository" if resource == "scan" else "/api/github/file"
+    response = module.app.test_client().post(route, json={"url":"https://github.com/octocat/Hello-World","path":"README"})
+    assert response.status_code == 413
+
+
+def test_workflow_write_permissions_are_reported_as_a_finding(monkeypatch):
+    module = importlib.import_module("backend.app")
+    path = ".github/workflows/ci.yml"
+    content = "name: CI\npermissions:\n  contents: write\n"
+    monkeypatch.setattr(module, "_raw_github_text", lambda *_args: content)
+    result = module.analyze_repository("/repos/fixture/repository", "main", [{"path": path}], commit_sha="a"*40)
+    issue = next(item for item in result["issues"] if "workflow requests write permissions" in item["title"])
+    assert issue["file"] == path and issue["severity"] == "medium"

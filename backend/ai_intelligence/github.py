@@ -14,6 +14,13 @@ class GitHubError(RuntimeError):
         self.status = status
 
 
+class NoGitHubRedirects(urllib.request.HTTPRedirectHandler):
+    """Keep hosted requests on their original GitHub host and repository URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def repository_name(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value):
         raise ValueError("Use a repository full name: owner/repository.")

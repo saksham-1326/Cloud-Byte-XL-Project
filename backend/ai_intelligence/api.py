@@ -60,7 +60,14 @@ def register_ai(app,connect):
         return run_id,attempt
 
     @bp.get('/overview')
-    def overview():return jsonify(status='SUCCESS',data=service.overview(repo_from(request.args)))
+    def overview():
+        if os.getenv('PUBLIC_DEMO_MODE') == '1' and os.getenv('PUBLIC_REPOSITORY_SCAN_ENABLED') == '1':
+            repo = repository_name(request.args.get('repository'))
+            allowed = repository_allowlist(os.getenv('AI_ALLOWED_REPOSITORIES', ''))
+            if repo not in allowed:
+                return jsonify(status='FAILED', code='AI_HISTORY_UNAVAILABLE',
+                               message='No AI history is available for this repository in the public workspace.'), 404
+        return jsonify(status='SUCCESS', data=service.overview(repo_from(request.args)))
 
     @bp.get('/runs')
     def runs():

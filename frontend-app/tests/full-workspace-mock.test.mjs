@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { DEMO_REPOSITORY, DEMO_REPOSITORY_URL, normalizeRepositoryUrl, validateDemoRepository } from "../src/repoAccess.js";
+import { DEMO_REPOSITORY, DEMO_REPOSITORY_URL, normalizeRepositoryUrl } from "../src/repoAccess.js";
 import { requestJson } from "../src/api.js";
 
 const app = readFileSync(new URL("../src/App.jsx",import.meta.url),"utf8");
@@ -14,17 +14,16 @@ test("demo repository accepts canonical and case-insensitive approved URLs",()=>
     "github.com/saksham-1326/Cloud-Byte-XL-Project",
     "https://github.com/SAKSHAM-1326/cloud-byte-xl-project/",
     "https://github.com/saksham-1326/Cloud-Byte-XL-Project.git",
-  ]) assert.equal(validateDemoRepository(value),DEMO_REPOSITORY_URL);
-  assert.equal(validateDemoRepository("https://github.com/IshitaNainwal/devops-exercises"),
+  ]) assert.equal(normalizeRepositoryUrl(value).toLowerCase(),DEMO_REPOSITORY_URL.toLowerCase());
+  assert.equal(normalizeRepositoryUrl("https://github.com/IshitaNainwal/devops-exercises"),
     "https://github.com/IshitaNainwal/devops-exercises");
-  assert.equal(validateDemoRepository("github.com/ISHITANAINWAL/DEVOPS-EXERCISES.git/"),
-    "https://github.com/IshitaNainwal/devops-exercises");
+  assert.equal(normalizeRepositoryUrl("github.com/ISHITANAINWAL/DEVOPS-EXERCISES.git/").toLowerCase(),
+    "https://github.com/ishitanainwal/devops-exercises");
   assert.equal(DEMO_REPOSITORY,"saksham-1326/Cloud-Byte-XL-Project");
 });
 
-test("public repository restrictions reject other repos and hostile URLs",()=>{
+test("public repository restrictions reject malformed and non-GitHub URLs",()=>{
   for(const value of [
-    "https://github.com/unapproved/repo",
     "https://evil.example/anything",
     "https://github.com.evil.example/saksham-1326/Cloud-Byte-XL-Project",
     "https://github.com/user/repo?access_token=x",
@@ -38,14 +37,14 @@ test("public repository restrictions reject other repos and hostile URLs",()=>{
     "https://github.com/IshitaNainwal//devops-exercises",
     "https://github.com/ignored/../IshitaNainwal/devops-exercises",
     "",
-  ]) assert.throws(()=>validateDemoRepository(value),Error);
+  ]) assert.throws(()=>normalizeRepositoryUrl(value),Error);
 });
 
-test("repository validation reports why permission denial occurred before network call",()=>{
-  assert.throws(()=>validateDemoRepository("github.com/other/repo"),/supports these repositories/);
+test("arbitrary public repository URLs are sent to the backend for visibility checks",()=>{
   assert.equal(normalizeRepositoryUrl("github.com/other/repo"),"https://github.com/other/repo");
-  assert.match(app,/repoUrl = validateDemoRepository\(url \|\| ""\)/);
-  assert.match(app,/The server has not approved this repository/);
+  assert.match(app,/repoUrl = normalizeRepositoryUrl\(url \|\| ""\)/);
+  assert.match(app,/Enter a public GitHub repository URL/);
+  assert.match(ai,/AI_HISTORY_UNAVAILABLE/);
 });
 
 test("all twelve navigation destinations have a page route",()=>{
@@ -110,7 +109,7 @@ test("mock backend success and read-only warning payload retain exact API contra
   });
   const result=await requestJson("https://example.invalid/api/github/repository",{
     method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({url:validateDemoRepository(DEMO_REPOSITORY_URL)})
+    body:JSON.stringify({url:normalizeRepositoryUrl(DEMO_REPOSITORY_URL)})
   });
   assert.equal(result.repository.fullName,DEMO_REPOSITORY);
   assert.equal(result.analysis.overall,76);

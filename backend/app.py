@@ -1,4 +1,5 @@
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, g, has_request_context
+from time import monotonic
 from flask_cors import CORS
 import psycopg
 from datetime import datetime
@@ -61,7 +62,33 @@ try:
     from .database import configuration as database_configuration, connect as database_connect
 except ImportError:
     from database import configuration as database_configuration, connect as database_connect
+try:
+    from .ai_intelligence.github import GitHubError, NoGitHubRedirects
+except ImportError:
+    from ai_intelligence.github import GitHubError, NoGitHubRedirects
+
 DB_CONFIG = database_configuration()
+PUBLIC_PREVIEW_MAX_BYTES = 300_000
+
+
+def read_public_github(request, timeout, limit, deadline=None, *, truncate=False):
+    deadline = deadline if deadline is not None else monotonic() + timeout
+    timeout = min(timeout, deadline - monotonic())
+    if timeout <= 0:
+        raise GitHubError("Repository request timed out. Please retry.", 504)
+    opener = urllib.request.build_opener(NoGitHubRedirects())
+    with opener.open(request, timeout=timeout) as response:
+        payload = bytearray()
+        while len(payload) <= limit:
+            if monotonic() >= deadline:
+                raise GitHubError("Repository request timed out. Please retry.", 504)
+            chunk = response.read1(min(65_536, limit + 1 - len(payload)))
+            if not chunk:
+                return payload
+            payload.extend(chunk)
+    if truncate:
+        return payload[:limit]
+    raise GitHubError("GitHub response exceeds the supported analysis size limit.", 413)
 
 
 def get_db_connection():
@@ -92,7 +119,8 @@ def github_request(endpoint):
         "X-GitHub-Api-Version": "2022-11-28",
     }
 
-    github_token = os.getenv("GITHUB_TOKEN")
+    public = os.getenv("PUBLIC_DEMO_MODE") == "1"
+    github_token = None if public else os.getenv("GITHUB_TOKEN")
 
     if github_token:
         headers["Authorization"] = f"Bearer {github_token}"
@@ -104,12 +132,26 @@ def github_request(endpoint):
     )
 
     try:
+        if public:
+            deadline = g.get("public_scan_deadline") if has_request_context() else None
+            limit = 450_000 if "/contents/" in endpoint else 16 * 1024 * 1024
+            return json.loads(read_public_github(request, 10, limit, deadline))
         with urllib.request.urlopen(request, timeout=20) as response:
             return json.loads(
                 response.read().decode("utf-8")
             )
 
     except urllib.error.HTTPError as error:
+        if public:
+            if 300 <= error.code < 400:
+                raise GitHubError("GitHub redirected this repository or file. Use the canonical public repository URL.", 409) from None
+            if error.code in (403, 429) and (error.code == 429 or error.headers.get("X-RateLimit-Remaining") == "0" or error.headers.get("Retry-After")):
+                raise GitHubError("GitHub API quota is temporarily exhausted. Retry later.", 429) from None
+            if error.code == 409:
+                raise GitHubError("This GitHub repository is empty or has no readable commits.", 422) from None
+            if error.code in (403, 404):
+                raise GitHubError("This GitHub repository or file is private, unavailable, or does not exist.", error.code) from None
+            raise GitHubError("GitHub could not serve the repository request. Retry later.", 502) from None
         if error.code == 404:
             raise ValueError(
                 "GitHub repository or resource was not found. "
@@ -138,9 +180,12 @@ def github_request(endpoint):
             f"GitHub API error: {message}"
         )
 
-    except urllib.error.URLError as error:
+    except (urllib.error.URLError, TimeoutError) as error:
+        if public:
+            timed_out = isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
+            raise GitHubError("GitHub request timed out. Please retry." if timed_out else "GitHub is temporarily unavailable.", 504 if timed_out else 502) from None
         raise ValueError(
-            f"Could not connect to GitHub: {error.reason}"
+            f"Could not connect to GitHub: {getattr(error, 'reason', error)}"
         )
 
 
@@ -442,7 +487,7 @@ def decode_github_file(file_data):
         return ""
 
 
-def _raw_github_text(owner, repo, revision, path):
+def _raw_github_text(owner, repo, revision, path, deadline=None):
     """Read a text file directly from raw.githubusercontent.com.
 
     The repository tree is obtained from the GitHub API once. File contents are
@@ -453,11 +498,19 @@ def _raw_github_text(owner, repo, revision, path):
     encoded_revision = quote(revision, safe="")
     url = f"https://raw.githubusercontent.com/{owner}/{repo}/{encoded_revision}/{encoded_path}"
     headers = {"User-Agent": "Cloud-ByteXL", "Accept": "text/plain"}
-    token = os.getenv("GITHUB_TOKEN")
+    public = os.getenv("PUBLIC_DEMO_MODE") == "1"
+    token = None if public else os.getenv("GITHUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
+        if public:
+            if any(part in {"", ".", ".."} for part in path.split("/")):
+                return ""
+            until = monotonic() + 5
+            if deadline is not None:
+                until = min(until, deadline)
+            return read_public_github(req, 5, PUBLIC_PREVIEW_MAX_BYTES, until, truncate=True).decode("utf-8", errors="ignore")
         with urllib.request.urlopen(req, timeout=5) as response:
             raw = response.read(300_000)
             return raw.decode("utf-8", errors="ignore")
@@ -894,10 +947,7 @@ def analyze_repository(repo_endpoint, default_branch, files, tree_truncated=Fals
         elif lp.endswith(config_ext) or lp.endswith(source_ext) or base.startswith(".env"):
             secondary.append(path)
 
-    ordered = []
-    for path in priority + secondary:
-        if path not in ordered:
-            ordered.append(path)
+    ordered = list(dict.fromkeys(priority + secondary))
     # Keep the initial HTTP scan inside the browser timeout and Gunicorn limit.
     # Prioritize configuration evidence and identify partial inspection honestly.
     # A larger batch belongs in a background job, not a blocking HTTP request.
@@ -906,9 +956,11 @@ def analyze_repository(repo_endpoint, default_branch, files, tree_truncated=Fals
 
     log_message(f"Starting source analysis: {len(selected)} files selected")
 
+    deadline = g.get("public_scan_deadline") if has_request_context() else None
+    extra = (deadline,) if deadline is not None else ()
     with ThreadPoolExecutor(max_workers=12) as executor:
         future_to_path = {
-            executor.submit(_raw_github_text, owner, repo, commit_sha or default_branch, path): path
+            executor.submit(_raw_github_text, owner, repo, commit_sha or default_branch, path, *extra): path
             for path in selected
         }
         for future in as_completed(future_to_path):
@@ -920,6 +972,9 @@ def analyze_repository(repo_endpoint, default_branch, files, tree_truncated=Fals
                 content = ""
             if content:
                 fetched[path] = content[:300_000]
+
+    if deadline is not None and monotonic() >= deadline:
+        raise GitHubError("Repository analysis timed out. Please retry.", 504)
 
     # Preserve repository priority order and enforce the 1.5MB analysis cap.
     total_bytes = 0
@@ -1110,6 +1165,7 @@ def analyze_repository(repo_endpoint, default_branch, files, tree_truncated=Fals
                               "Pin third-party actions to a release tag or commit SHA.", "GitHub Actions")
             if re.search(r"permissions:\s*\n\s*contents:\s*write|permissions:\s*write-all", content, re.I):
                 add_issue("medium", "GitHub Actions workflow requests write permissions", "CI/CD", path, _line_number(content, r"permissions:"), "Workflow permissions include write access.",
+                          "A workflow explicitly requests write access.",
                           "Broad token permissions increase the impact of a compromised workflow.",
                           "Grant only the repository permissions required by each job.", "GitHub Actions security")
 
@@ -1447,6 +1503,7 @@ def connect_github_repository():
 
         if os.getenv("PUBLIC_DEMO_MODE") == "1" and (
             repository.get("private") is not False
+            or repository.get("visibility", "public") != "public"
             or str(repository.get("full_name", "")).lower() != f"{owner}/{repo}".lower()
         ):
             return jsonify(status="FAILED", message="GitHub did not return the approved public repository."), 403
@@ -1499,6 +1556,8 @@ def connect_github_repository():
             f"{encoded_commit}?recursive=1"
         )
 
+        if os.getenv("PUBLIC_DEMO_MODE") == "1" and tree.get("truncated"):
+            raise GitHubError("This repository exceeds the supported file tree size.", 413)
         files = []
 
         for item in tree.get("tree", []):
@@ -1754,6 +1813,9 @@ def connect_github_repository():
 
         return jsonify(response), 200
 
+    except GitHubError as error:
+        return jsonify(status="FAILED", message=str(error)), error.status
+
     except ValueError as error:
         return jsonify({
             "status": "FAILED",
@@ -1893,6 +1955,7 @@ def get_github_file():
 
         if os.getenv("PUBLIC_DEMO_MODE") == "1" and (
             repository.get("private") is not False
+            or repository.get("visibility", "public") != "public"
             or str(repository.get("full_name", "")).lower() != f"{owner}/{repo}".lower()
         ):
             return jsonify(status="FAILED", message="GitHub did not return the approved public repository."), 403
@@ -1903,6 +1966,11 @@ def get_github_file():
             "default_branch",
             "main",
         )
+
+        if os.getenv("PUBLIC_DEMO_MODE") == "1" and any(
+            part in {"", ".", ".."} for part in file_path.split("/")
+        ):
+            raise GitHubError("Use a valid repository-relative file path.", 400)
 
         encoded_path = quote(
             file_path.strip("/"),
@@ -1919,7 +1987,9 @@ def get_github_file():
             f"{encoded_path}?ref={encoded_ref}"
         )
 
-        if file_data.get("type") != "file":
+        if os.getenv("PUBLIC_DEMO_MODE") == "1" and file_data.get("size", 0) > PUBLIC_PREVIEW_MAX_BYTES:
+            raise GitHubError("This file exceeds the public preview size limit.", 413)
+        if file_data.get("type") != "file" or file_data.get("submodule_git_url"):
             return jsonify({
                 "status": "FAILED",
                 "message": (
@@ -1973,6 +2043,9 @@ def get_github_file():
 
             "content": content,
         }), 200
+
+    except GitHubError as error:
+        return jsonify(status="FAILED", message=str(error)), error.status
 
     except ValueError as error:
         return jsonify({
