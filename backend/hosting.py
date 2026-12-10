@@ -1,11 +1,11 @@
 """Fail-closed Render public-demo profile; local behavior remains separate."""
-import os,logging,ipaddress,re
+import os,logging,ipaddress
 from urllib.parse import urlsplit
 from flask import request,jsonify
 from .database import configuration
-from .ai_intelligence.github import repository_name,redact
+from .ai_intelligence.github import public_repository_parts, repository_allowlist, redact
 
-PUBLIC_READS={'/','/healthz','/readyz','/api/github/repository/latest',
+PUBLIC_READS={'/','/healthz','/readyz',
              *('/api/ai/v1/'+p for p in ['overview','runs','predictions','models','rca','evaluation','outcomes'])}
 PUBLIC_POST_READS={'/api/github/repository','/api/github/file'}
 
@@ -20,7 +20,7 @@ def validate_environment(env=None):
         if u.scheme!='https' or not u.hostname or u.hostname in ('localhost','127.0.0.1','::1') or u.username or u.password or u.path or u.query or u.fragment or '*' in origin:
             raise ValueError('CORS_ORIGINS must contain exact HTTPS frontend origins.')
     if not origins:raise ValueError('Explicit CORS_ORIGINS required.')
-    repos={repository_name(x.strip()) for x in e.get('AI_ALLOWED_REPOSITORIES','').split(',') if x.strip()}
+    repos=repository_allowlist(e.get('AI_ALLOWED_REPOSITORIES',''))
     if not repos:raise ValueError('Explicit AI_ALLOWED_REPOSITORIES required.')
     cfg=configuration(e)
     if not all(cfg.get(k) for k in ('host','dbname','user','password')) or cfg.get('sslmode') not in ('require','verify-ca','verify-full'):
@@ -56,10 +56,8 @@ def register_public_demo(app,connect,allowed):
             raw=data.get('url','')
             if not isinstance(raw,str):return jsonify(status='FAILED',message='Repository URL required.'),400
             try:
-                u=urlsplit(raw)
-                if u.scheme!='https' or u.netloc.lower()!='github.com' or u.query or u.fragment:
-                    raise ValueError()
-                repo=repository_name(re.sub(r'\.git$', '', u.path.strip('/'), flags=re.IGNORECASE))
+                owner, name = public_repository_parts(raw)
+                repo = f"{owner}/{name}".lower()
             except ValueError:
                 return jsonify(status='FAILED',message='Approved HTTPS GitHub repository URL required.'),400
             if repo not in allowed:return jsonify(status='FAILED',message='Repository is not allowlisted.'),403

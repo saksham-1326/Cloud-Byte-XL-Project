@@ -17,7 +17,33 @@ class GitHubError(RuntimeError):
 def repository_name(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value):
         raise ValueError("Use a repository full name: owner/repository.")
+    if any(part in {".", ".."} for part in value.split("/")):
+        raise ValueError("Use a repository full name: owner/repository.")
     return value.lower()
+
+
+def repository_allowlist(value):
+    if not value.strip():
+        return set()
+    return {repository_name(item.strip()) for item in value.split(",")}
+
+
+def public_repository_parts(value):
+    """Validate the original URL before any parser can normalize its authority or path."""
+    if not isinstance(value, str):
+        raise ValueError("Approved HTTPS GitHub repository URL required.")
+    match = re.fullmatch(
+        r"(?:https://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?",
+        value.strip(),
+        re.IGNORECASE | re.ASCII,
+    )
+    if not match:
+        raise ValueError("Approved HTTPS GitHub repository URL required.")
+    owner, repo = match.groups()
+    if repo.lower().endswith(".git"):
+        repo = repo[:-4]
+    repository_name(f"{owner}/{repo}")
+    return owner, repo
 
 
 def redact(text):

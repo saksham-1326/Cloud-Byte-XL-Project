@@ -5,7 +5,7 @@ import os
 import uuid
 from urllib.parse import urlparse
 from flask import Blueprint, request, jsonify
-from .github import ActionsClient, GitHubError, repository_name, redact
+from .github import ActionsClient, GitHubError, repository_allowlist, repository_name, redact
 from .store import Store
 from .service import IntelligenceService
 
@@ -44,7 +44,7 @@ def register_ai(app,connect):
 
     def repo_from(data):
         repo=repository_name(data.get('repository'))
-        allowed={v.strip().lower() for v in os.getenv('AI_ALLOWED_REPOSITORIES','').split(',') if v.strip()}
+        allowed=repository_allowlist(os.getenv('AI_ALLOWED_REPOSITORIES',''))
         if allowed and repo not in allowed:raise ValueError('Repository is outside the configured AI allowlist.')
         if not allowed and (os.getenv('PUBLIC_DEMO_MODE')=='1' or request.remote_addr not in ('127.0.0.1','::1')):raise ValueError('Remote AI access requires a repository allowlist.')
         return repo
@@ -141,7 +141,7 @@ def register_ai(app,connect):
         if not hmac.compare_digest(signature,request.headers.get('X-Hub-Signature-256','')):return jsonify(status='FAILED',message='Invalid webhook signature.'),401
         if request.headers.get('X-GitHub-Event')!='workflow_run':return jsonify(status='IGNORED'),200
         data=body();repo=repository_name(data.get('repository',{}).get('full_name'))
-        allowed={v.strip().lower() for v in os.getenv('AI_ALLOWED_REPOSITORIES','').split(',') if v.strip()}
+        allowed=repository_allowlist(os.getenv('AI_ALLOWED_REPOSITORIES',''))
         if repo not in allowed:return jsonify(status='FAILED',message='Webhook repository not allowlisted.'),403
         run=data.get('workflow_run',{});run_id,attempt=run_key({'run_id':run.get('id'),'attempt':run.get('run_attempt',1)})
         action=data.get('action')

@@ -154,6 +154,10 @@ def parse_github_url(repo_url):
         github.com/owner/repository
     """
 
+    if os.getenv("PUBLIC_DEMO_MODE") == "1":
+        from .ai_intelligence.github import public_repository_parts
+        return public_repository_parts(repo_url)
+
     if not isinstance(repo_url, str) or not repo_url.strip():
         raise ValueError(
             "GitHub repository URL is required."
@@ -1702,7 +1706,8 @@ def connect_github_repository():
                 "but could not be saved to PostgreSQL."
             )
 
-        latest_github_repository = response
+        if os.getenv("PUBLIC_DEMO_MODE") != "1":
+            latest_github_repository = response
 
         log_message(
             "\n========== GITHUB REPOSITORY INGESTED =========="
@@ -1776,6 +1781,8 @@ def connect_github_repository():
     methods=["GET"],
 )
 def get_latest_github_repository():
+    if os.getenv("PUBLIC_DEMO_MODE") == "1":
+        return jsonify(status="FAILED", message="Endpoint unavailable in read-only public demo."), 403
     # Fast path: use the in-memory result from the current backend process.
     if latest_github_repository is not None:
         return jsonify(latest_github_repository), 200

@@ -1,5 +1,6 @@
 """Mocked hosted read-only repository routing; no external calls or DB writes."""
 from flask import Flask, jsonify, request
+import pytest
 
 from backend.hosting import register_public_demo, validate_environment
 
@@ -41,6 +42,7 @@ def test_exact_public_demo_repository_authorized_without_write():
         "https://github.com/SAKSHAM-1326/CLOUD-BYTE-XL-PROJECT",
         "https://github.com/IshitaNainwal/devops-exercises",
         "https://github.com/ISHITANAINWAL/devops-exercises.GIT",
+        "www.github.com/IshitaNainwal/devops-exercises.git/",
     ]:
         response=client.post("/api/github/repository",json={"url":url})
         assert response.status_code==200
@@ -59,7 +61,13 @@ def test_other_repositories_refused_and_malformed_urls_refused():
         assert client.post("/api/github/file",json={"url":url}).status_code==403
     for url in ["http://github.com/saksham-1326/Cloud-Byte-XL-Project",
                 "https://github.com/saksham-1326/Cloud-Byte-XL-Project?secret=x",
-                "https://example.com/saksham-1326/Cloud-Byte-XL-Project"]:
+                "https://example.com/saksham-1326/Cloud-Byte-XL-Project",
+                "https://github.com:443/IshitaNainwal/devops-exercises",
+                "https://user@github.com/IshitaNainwal/devops-exercises",
+                "https://github.com/IshitaNainwal/devops-exercises#",
+                "https://github.com/IshitaNainwal/devops-exercises?",
+                "https://github.com/IshitaNainwal//devops-exercises",
+                "https://github.com/ignored/../IshitaNainwal/devops-exercises"]:
         assert client.post("/api/github/repository",json={"url":url}).status_code==400
 
 
@@ -81,3 +89,25 @@ def test_deployed_expected_allowlist_normalizes_exact_repo():
         "DATABASE_URL":"postgresql://reader:test-password@db.example.invalid/neondb?sslmode=require",
     }
     assert validate_environment(config)=={DEMO, EXERCISES}
+
+
+@pytest.mark.parametrize("first,second", [(DEMO, EXERCISES), (EXERCISES, DEMO)])
+def test_public_latest_never_reaches_unscoped_handler(first, second):
+    app = create_mock_app()
+
+    @app.get("/api/github/repository/latest")
+    def latest():
+        pytest.fail("Public latest must not inspect memory or fall back to PostgreSQL")
+
+    client = app.test_client()
+
+    def assert_latest_blocked():
+        for repo in (None, first, second, "unapproved/repo"):
+            query = {} if repo is None else {"repository": repo}
+            for method in ("GET", "HEAD", "OPTIONS"):
+                assert client.open("/api/github/repository/latest", method=method, query_string=query).status_code == 403
+
+    assert_latest_blocked()
+    for repo in (first, second):
+        assert client.post("/api/github/repository", json={"url": f"https://github.com/{repo}"}).status_code == 200
+        assert_latest_blocked()

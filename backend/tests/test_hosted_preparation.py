@@ -12,6 +12,40 @@ def test_hosted_config_uses_URL_and_requires_TLS():
     for update in [{'CORS_ORIGINS':'*'},{'CORS_ORIGINS':'http://localhost:5173'},{'RCA_PROVIDER':'gemini'},{'CI_CALLBACK_ENABLED':'1'},{'FLASK_DEBUG':'1'},{'PUBLIC_DEMO_MODE':'0'},{'AI_ALLOWED_REPOSITORIES':''},{'DB_SSLMODE':'disable'}]:
         with pytest.raises(ValueError):validate_environment({**env(),**update})
 
+@pytest.mark.parametrize("value", [None, "o/r,,other/repo", "https://github.com/o/r", "o/.."])
+def test_public_allowlist_rejects_missing_or_invalid_entries(value):
+    settings = env()
+    if value is None:
+        settings.pop("AI_ALLOWED_REPOSITORIES")
+    else:
+        settings["AI_ALLOWED_REPOSITORIES"] = value
+    with pytest.raises(ValueError):
+        validate_environment(settings)
+
+
+def test_local_latest_keeps_memory_and_database_recovery(monkeypatch):
+    from unittest.mock import MagicMock
+
+    module = importlib.import_module("backend.app")
+    monkeypatch.delenv("PUBLIC_DEMO_MODE", raising=False)
+    database = MagicMock()
+    monkeypatch.setattr(module, "get_db_connection", database)
+    client = module.app.test_client()
+
+    monkeypatch.setattr(module, "latest_github_repository", {"status": "SUCCESS", "repository": {"name": "memory"}})
+    assert client.get("/api/github/repository/latest").json["repository"]["name"] == "memory"
+    database.assert_not_called()
+
+    monkeypatch.setattr(module, "latest_github_repository", None)
+    cursor = database.return_value.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = ("database", "https://github.com/fixture/database", "main")
+    restored = client.get("/api/github/repository/latest")
+    assert restored.status_code == 200 and restored.json["restoredFromDatabase"]
+    assert restored.json["repository"]["name"] == "database"
+    cursor.fetchone.return_value = None
+    assert client.get("/api/github/repository/latest").status_code == 404
+
+
 def test_invalid_connection_does_not_expose_secret():
     with pytest.raises(ValueError,match='Invalid DATABASE_URL'):configuration({'DATABASE_URL':'postgresql://secret:password@host:bad/db'})
 
@@ -41,11 +75,14 @@ def test_public_repository_analysis_never_attempts_persistence(monkeypatch):
     from backend.app import app
     module=importlib.import_module('backend.app');monkeypatch.setenv('PUBLIC_DEMO_MODE','1')
     responses={'/repos/o/r':dict(id=1,name='r',full_name='o/r',private=False,html_url='https://github.com/o/r',default_branch='main',owner={'login':'o'}),'/repos/o/r/commits/main':{'sha':'a'*40},'/repos/o/r/languages':{},'/repos/o/r/git/trees/'+'a'*40+'?recursive=1':{'tree':[],'truncated':False},'/repos/o/r/commits?per_page=10':[],'/repos/o/r/contributors?per_page=10':[]}
+    monkeypatch.setattr(module,'latest_github_repository',None)
     monkeypatch.setattr(module,'github_request',lambda path:responses[path])
     monkeypatch.setattr(module,'save_github_repository',lambda repo:(_ for _ in ()).throw(AssertionError('write attempted')))
     response=app.test_client().post('/api/github/repository',json={'url':'https://github.com/o/r'})
     assert response.status_code==200 and 'read-only' in response.json['databaseWarning']
     assert 'databaseId' not in response.json['repository']
+    assert module.latest_github_repository is None
+    assert app.test_client().get('/api/github/repository/latest').status_code == 403
     for unapproved_metadata in ({'private': True}, {'full_name': 'other/repo'}):
         original = responses['/repos/o/r']
         responses['/repos/o/r'] = {**original, **unapproved_metadata}

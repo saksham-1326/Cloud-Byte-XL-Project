@@ -32,6 +32,11 @@ test("public repository restrictions reject other repos and hostile URLs",()=>{
     "https://user:pass@github.com/user/repo",
     "http://github.com/saksham-1326/Cloud-Byte-XL-Project",
     "https://github.com/owner/repo/extra",
+    "https://github.com:443/IshitaNainwal/devops-exercises",
+    "https://github.com/IshitaNainwal/devops-exercises?",
+    "https://github.com/IshitaNainwal/devops-exercises#",
+    "https://github.com/IshitaNainwal//devops-exercises",
+    "https://github.com/ignored/../IshitaNainwal/devops-exercises",
     "",
   ]) assert.throws(()=>validateDemoRepository(value),Error);
 });
