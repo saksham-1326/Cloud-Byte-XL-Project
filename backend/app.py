@@ -1,5 +1,7 @@
 from flask import Flask, request, jsonify, g, has_request_context
-from time import monotonic
+from time import monotonic, time
+from math import ceil
+from threading import Lock
 from flask_cors import CORS
 import psycopg
 from datetime import datetime
@@ -71,6 +73,56 @@ DB_CONFIG = database_configuration()
 PUBLIC_PREVIEW_MAX_BYTES = 300_000
 
 
+_public_quota_lock = Lock()
+_public_retry_until = 0.0
+
+
+class PublicGitHubQuota(GitHubError):
+    def __init__(self, retry_after):
+        super().__init__("GitHub API quota is temporarily exhausted. Retry later.", 429)
+        self.retry_after = retry_after
+
+
+def remember_public_quota(headers):
+    global _public_retry_until
+    retry = headers.get("Retry-After", "")
+    reset = headers.get("X-RateLimit-Reset", "")
+    waits = []
+    if retry.isascii() and retry.isdigit() and len(retry) <= 12:
+        waits.append(int(retry))
+    if headers.get("X-RateLimit-Remaining") == "0" and reset.isascii() and reset.isdigit() and len(reset) <= 12:
+        waits.append(int(reset) - time())
+    with _public_quota_lock:
+        _public_retry_until = max(_public_retry_until, monotonic() + max(1, ceil(max(waits, default=60))))
+
+
+def public_retry_after():
+    with _public_quota_lock:
+        return max(0, ceil(_public_retry_until - monotonic()))
+
+
+def is_public_rate_limit(error, headers):
+    if error.code == 429:
+        return True
+    if error.code != 403:
+        return False
+    if headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After"):
+        return True
+    if error.fp is None:
+        return False
+    try:
+        return b"secondary rate limit" in error.read1(4096).lower()
+    except OSError:
+        return False
+
+
+def github_failure(error):
+    response = jsonify(status="FAILED", message=str(error))
+    if isinstance(error, PublicGitHubQuota):
+        response.headers["Retry-After"] = str(error.retry_after)
+    return response, error.status
+
+
 def read_public_github(request, timeout, limit, deadline=None, *, truncate=False):
     deadline = deadline if deadline is not None else monotonic() + timeout
     timeout = min(timeout, deadline - monotonic())
@@ -78,6 +130,8 @@ def read_public_github(request, timeout, limit, deadline=None, *, truncate=False
         raise GitHubError("Repository request timed out. Please retry.", 504)
     opener = urllib.request.build_opener(NoGitHubRedirects())
     with opener.open(request, timeout=timeout) as response:
+        if request.host == "api.github.com" and response.headers.get("X-RateLimit-Remaining") == "0":
+            remember_public_quota(response.headers)
         payload = bytearray()
         while len(payload) <= limit:
             if monotonic() >= deadline:
@@ -106,9 +160,8 @@ def github_request(endpoint):
     """
     Read data from the GitHub REST API.
 
-    Public repositories work without a token.
-    If GITHUB_TOKEN is configured in the environment, it is used
-    for authenticated requests and private repositories.
+    Hosted scans use only the dedicated public-scan credential.
+    Local mode retains its existing GITHUB_TOKEN behavior.
     """
 
     url = f"{GITHUB_API}{endpoint}"
@@ -133,6 +186,14 @@ def github_request(endpoint):
 
     try:
         if public:
+            if request.type != "https" or request.host != "api.github.com":
+                raise GitHubError("Invalid public GitHub API destination.", 400)
+            wait = public_retry_after()
+            if wait:
+                raise PublicGitHubQuota(wait)
+            scan_token = os.getenv("GITHUB_PUBLIC_SCAN_TOKEN", "").strip()
+            if scan_token:
+                request.add_unredirected_header("Authorization", f"Bearer {scan_token}")
             deadline = g.get("public_scan_deadline") if has_request_context() else None
             limit = 450_000 if "/contents/" in endpoint else 16 * 1024 * 1024
             return json.loads(read_public_github(request, 10, limit, deadline))
@@ -145,8 +206,12 @@ def github_request(endpoint):
         if public:
             if 300 <= error.code < 400:
                 raise GitHubError("GitHub redirected this repository or file. Use the canonical public repository URL.", 409) from None
-            if error.code in (403, 429) and (error.code == 429 or error.headers.get("X-RateLimit-Remaining") == "0" or error.headers.get("Retry-After")):
-                raise GitHubError("GitHub API quota is temporarily exhausted. Retry later.", 429) from None
+            headers = error.headers or {}
+            if is_public_rate_limit(error, headers):
+                remember_public_quota(headers)
+                raise PublicGitHubQuota(public_retry_after()) from None
+            if error.code == 401:
+                raise GitHubError("Public GitHub scan authentication failed. Contact the administrator.", 502) from None
             if error.code == 409:
                 raise GitHubError("This GitHub repository is empty or has no readable commits.", 422) from None
             if error.code in (403, 404):
@@ -1503,7 +1568,7 @@ def connect_github_repository():
 
         if os.getenv("PUBLIC_DEMO_MODE") == "1" and (
             repository.get("private") is not False
-            or repository.get("visibility", "public") != "public"
+            or repository.get("visibility") != "public"
             or str(repository.get("full_name", "")).lower() != f"{owner}/{repo}".lower()
         ):
             return jsonify(status="FAILED", message="GitHub did not return the approved public repository."), 403
@@ -1814,7 +1879,7 @@ def connect_github_repository():
         return jsonify(response), 200
 
     except GitHubError as error:
-        return jsonify(status="FAILED", message=str(error)), error.status
+        return github_failure(error)
 
     except ValueError as error:
         return jsonify({
@@ -1955,7 +2020,7 @@ def get_github_file():
 
         if os.getenv("PUBLIC_DEMO_MODE") == "1" and (
             repository.get("private") is not False
-            or repository.get("visibility", "public") != "public"
+            or repository.get("visibility") != "public"
             or str(repository.get("full_name", "")).lower() != f"{owner}/{repo}".lower()
         ):
             return jsonify(status="FAILED", message="GitHub did not return the approved public repository."), 403
@@ -2045,7 +2110,7 @@ def get_github_file():
         }), 200
 
     except GitHubError as error:
-        return jsonify(status="FAILED", message=str(error)), error.status
+        return github_failure(error)
 
     except ValueError as error:
         return jsonify({

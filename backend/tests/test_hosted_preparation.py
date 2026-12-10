@@ -74,7 +74,7 @@ def test_public_AI_reads_without_admin_but_mutations_are_denied(monkeypatch):
 def test_public_repository_analysis_never_attempts_persistence(monkeypatch):
     from backend.app import app
     module=importlib.import_module('backend.app');monkeypatch.setenv('PUBLIC_DEMO_MODE','1')
-    responses={'/repos/o/r':dict(id=1,name='r',full_name='o/r',private=False,html_url='https://github.com/o/r',default_branch='main',owner={'login':'o'}),'/repos/o/r/commits/main':{'sha':'a'*40},'/repos/o/r/languages':{},'/repos/o/r/git/trees/'+'a'*40+'?recursive=1':{'tree':[],'truncated':False},'/repos/o/r/commits?per_page=10':[],'/repos/o/r/contributors?per_page=10':[]}
+    responses={'/repos/o/r':dict(id=1,name='r',full_name='o/r',private=False,visibility='public',html_url='https://github.com/o/r',default_branch='main',owner={'login':'o'}),'/repos/o/r/commits/main':{'sha':'a'*40},'/repos/o/r/languages':{},'/repos/o/r/git/trees/'+'a'*40+'?recursive=1':{'tree':[],'truncated':False},'/repos/o/r/commits?per_page=10':[],'/repos/o/r/contributors?per_page=10':[]}
     monkeypatch.setattr(module,'latest_github_repository',None)
     monkeypatch.setattr(module,'github_request',lambda path:responses[path])
     monkeypatch.setattr(module,'save_github_repository',lambda repo:(_ for _ in ()).throw(AssertionError('write attempted')))
@@ -83,7 +83,7 @@ def test_public_repository_analysis_never_attempts_persistence(monkeypatch):
     assert 'databaseId' not in response.json['repository']
     assert module.latest_github_repository is None
     assert app.test_client().get('/api/github/repository/latest').status_code == 403
-    for unapproved_metadata in ({'private': True}, {'full_name': 'other/repo'}):
+    for unapproved_metadata in ({'private': True}, {'visibility': 'internal'}, {'visibility': None}, {'full_name': 'other/repo'}):
         original = responses['/repos/o/r']
         responses['/repos/o/r'] = {**original, **unapproved_metadata}
         for path in ('/api/github/repository', '/api/github/file'):
@@ -114,32 +114,82 @@ assert not app.debug
     subprocess.run([sys.executable,'-c',code],env=child,check=True,capture_output=True,timeout=30)
 
 
-@pytest.mark.parametrize(("upstream", "expected"), [(301, 409), (403, 429), (429, 429), (409, 422)])
-def test_hosted_github_errors_are_safe_and_never_redirect(monkeypatch, upstream, expected):
+@pytest.mark.parametrize(("upstream", "headers", "expected", "seconds"), [
+    (301, {}, 409, None),
+    (401, {}, 502, None),
+    (403, {"X-RateLimit-Remaining":"0", "X-RateLimit-Reset":"1030"}, 429, 30),
+    (429, {"Retry-After":"17", "X-RateLimit-Remaining":"0", "X-RateLimit-Reset":"1008"}, 429, 17),
+    (403, {}, 429, 60),
+    (409, {}, 422, None),
+])
+def test_hosted_github_errors_are_safe_and_never_redirect(monkeypatch, upstream, headers, expected, seconds):
+    from io import BytesIO
     from urllib.error import HTTPError
     from backend.ai_intelligence.github import NoGitHubRedirects
 
     monkeypatch.setenv("PUBLIC_DEMO_MODE", "1")
-    monkeypatch.setenv("GITHUB_TOKEN", "unused-test-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-privileged-credential")
+    monkeypatch.setenv("GITHUB_PUBLIC_SCAN_TOKEN", "fixture-public-credential")
     module = importlib.import_module("backend.app")
+    monkeypatch.setattr(module, "_public_retry_until", 0)
+    monkeypatch.setattr(module, "time", lambda: 1000)
+    now = [100]
+    monkeypatch.setattr(module, "monotonic", lambda: now[0])
+    calls = []
 
     def opener(handler):
         assert isinstance(handler, NoGitHubRedirects)
-        assert handler.redirect_request(None, None, 301, "", {}, "https://other.invalid") is None
 
         class FakeOpener:
             def open(self, req, timeout):
                 assert req.host == "api.github.com"
-                assert not req.has_header("Authorization")
-                raise HTTPError(req.full_url, upstream, "sensitive upstream text", {"X-RateLimit-Remaining":"0"}, None)
+                assert req.unredirected_hdrs["Authorization"] == "Bearer fixture-public-credential"
+                assert handler.redirect_request(req, None, 301, "", {}, "https://other.invalid") is None
+                calls.append(req)
+                body = BytesIO(b"secondary rate limit, fixture-public-credential")
+                raise HTTPError(req.full_url, upstream, "fixture-public-credential", headers, body)
 
         return FakeOpener()
 
     monkeypatch.setattr(module.urllib.request, "build_opener", opener)
-    for endpoint in ("/api/github/repository", "/api/github/file"):
-        result = module.app.test_client().post(endpoint, json={"url":"https://github.com/octocat/Hello-World","path":"README"})
+    client = module.app.test_client()
+    routes = ("/api/github/repository", "/api/github/file")
+    data = {"url":"https://github.com/octocat/Hello-World", "path":"README"}
+    for endpoint in routes:
+        result = client.post(endpoint, json=data)
         assert result.status_code == expected
-        assert "sensitive" not in result.json["message"]
+        assert "fixture-public-credential" not in result.get_data(as_text=True)
+        if seconds is not None:
+            assert result.headers["Retry-After"] == str(seconds)
+    assert len(calls) == (1 if seconds is not None else 2)
+    if seconds is not None:
+        now[0] += seconds
+        assert client.post(routes[0], json=data).status_code == 429
+        assert len(calls) == 2
+
+
+def test_hosted_scan_token_is_never_sent_to_raw_host_or_replaced_by_privileged_token(monkeypatch):
+    module = importlib.import_module("backend.app")
+    monkeypatch.setenv("PUBLIC_DEMO_MODE", "1")
+    monkeypatch.setenv("GITHUB_PUBLIC_SCAN_TOKEN", "fixture-scan-credential")
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-privileged-credential")
+    monkeypatch.setattr(module, "_public_retry_until", 0)
+    headers = []
+
+    def read(req, *_args, **_kwargs):
+        headers.append((req.host, req.get_header("Authorization")))
+        return b'{}'
+
+    monkeypatch.setattr(module, "read_public_github", read)
+    assert module.github_request("/repos/example/test") == {}
+    module._raw_github_text("example", "test", "a"*40, "README")
+    monkeypatch.delenv("GITHUB_PUBLIC_SCAN_TOKEN")
+    assert module.github_request("/repos/example/test") == {}
+    assert headers == [
+        ("api.github.com", "Bearer fixture-scan-credential"),
+        ("raw.githubusercontent.com", None),
+        ("api.github.com", None),
+    ]
 
 
 @pytest.mark.parametrize("resource", ["scan", "preview"])
@@ -149,7 +199,7 @@ def test_hosted_oversized_repository_or_preview(monkeypatch, resource):
 
     def github(path):
         if path == "/repos/octocat/Hello-World":
-            return {"full_name":"octocat/Hello-World", "private":False, "default_branch":"main"}
+            return {"full_name":"octocat/Hello-World", "private":False, "visibility":"public", "default_branch":"main"}
         if "/git/trees/" in path:
             return {"truncated":True}
         if "/contents/" in path:
